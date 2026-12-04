@@ -1,0 +1,500 @@
+---
+title: "Partial thesis results"
+author: "Itai Bojdak-Yates"
+date: "`r Sys.Date()`"
+output: 
+  html_document: 
+    theme: cosmo
+---
+
+```{r setup, include = F}
+knitr::opts_chunk$set(echo = F, message = F, warning = F, fig.dim = c(7.5, 4))
+
+library(tidyverse)
+library(knitr)
+library(tmaptools)
+library(sf)
+library(terra)
+library(tmap)
+library(tigris)
+library(elevatr)
+library(kableExtra)
+library(DT)
+library(patchwork)
+library(scales)
+library(colorBlindness)
+library(rstatix)
+library(lme4)
+library(lmerTest)
+
+dams <- read_csv("Damlist.csv") %>% 
+  mutate(flux = Q_cms_ds / A_wet, 
+         # use this to assess the assumptions behind Darcy's Law
+         design = ifelse(design %in% c("Silted PALS", "Abandoned beaver"), "Inactive", design)) 
+         # use this to improve data analysis for design by creating more data points per category
+
+dams$Q_delt_pct <- as.numeric(sub("%", "", dams$Q_delt_pct))
+dams$res_delt_pct <- as.numeric(sub("%", "", dams$res_delt_pct))
+dams$surv_date <- mdy(dams$surv_date)
+```
+
+
+## Background
+
+Beaver dams dramatically alter the hydrology, geomorphology, and ecology of riparian areas and valley bottoms (Fig. 1). The resulting positive effects on water and sediment attenuation, flood and fire mitigation, and biodiversity are driving broad implementation of beaver-based stream restoration and construction of beaver dam analogs (BDAs; Fig. 2). However, key hydraulic parameters of both BDAs and natural beaver dams remain ill-constrained, making it difficult to accurately model the effects of either natural beaver dams or BDAs. Improved understanding of the hydraulics of beaver dams and BDAs will enable restoration practitioners to better model the outcomes of restoration projects and implement BDAs that more effectively mimic beaver dams. My research focuses on quantifying key hydraulic parameters used in common modeling software, especially the permeability and hydraulic roughness (friction) of dams, based on field measurements. This research will constrain those values to improve modeling efforts and allow for comparisons of beaver dams to different types of BDAs to assess best practices when designing sttream restoration projects.
+
+| ![](images/KV_beavs.jpg){width="3.23in"}  ![](images/KV_nobeavs.jpg){width="3.23in"}
+
+*Figure 1: The Kawuneeche Valley, in Rocky Mountain National Park, Colorado, USA, with (left) and without (right) a large population of resident beavers. Note the differences in standing water, tall willow cover, and clearly defined stream channels. Left: NPS photo archives; right: Google Earth; modeled after Fig. 1 in Mertz (2025)*
+
+
+| ![](images/CMC-04.jpeg){width="2.15in"}  ![](images/MGR-05-17.jpeg){width="2.15in"}  ![](images/KBC-06.jpeg){width="2.15in"}
+
+*Figure 2: A beaver dam (left), post-willow weave BDA (center,), and conifer logjam BDA (right)*
+
+
+#### Objectives
+
+1.  Quantify key hydraulic parameters, especially permeability (as represented by intrinsic permeability, $k_i$, determined through Darcy's Law) and hydraulic roughness (as represented by Manning's $n$, a dimensionless value).
+2.  Quantify mean residence time of water in ponds using two methods - volume-discharge and salt slug tracer tests - and compare mean residence time to permeability and roughness.
+3.  Compare permeability, roughness, and residence time between different types of BDAs and beaver dams.
+4.  Evaluate relationships between parameters of interest and other variables, including stream discharge, dam dimensions and dam age.
+5.  Compare results between residence time methods.
+
+#### Study area
+
+All data were collected from beaver dams and BDAs in the northern Front Range, Colorado, USA (Fig 3). Dams are situated in and downstream of formerly glaciated valleys, between 2310 and 2740 meters above sea level. The climate is generally cool and dry, with heavy snow in winter and convective thunderstorms in summer. Streams at this elevation are snowmelt-dominated, with a strong runoff peak in late spring or early summer and a return to baseflow conditions by late August. Floodplains are dominated by willow (*Salix* spp.) and various grasses and sedges, while uplands are dominated by sagebrush, pines (especially *P. contorta* and *P. ponderosa*), and occasional firs and spruces. Low-intensity fires were historically common at lower elevation sites, and many sites are located downstream of recent fire scars, particularly the 2020 Cameron Peak fire. Land management and usage history vary, including active ranching, historic ranching, wilderness preservation, and active management strategies aiming to restore willow-dominated wetlands.
+
+```{r}
+map_bounds <-  data.frame(name = c("NW", "NE", "SE", "SW"), 
+                          # create a bounding box so that all the race points appear comfortably on the map
+                   long = c(min(dams$long) - 0.05, # westernmost point
+                            max(dams$long) + 0.05, # 0.05 degrees roughly equals 5 km
+                            max(dams$long) + 0.05, 
+                            min(dams$long) - 0.05), # easternmost point
+                   lat = c(max(dams$lat) + 0.05, # northernmost point
+                           max(dams$lat) + 0.05, 
+                           min(dams$lat) - 0.05, # southernmost point
+                           min(dams$lat) - 0.05)) 
+
+markers <- data.frame(name = c("Estes Park", "Long Draw Reservoir", "CSU Mountain Campus"), 
+                            long = c(-105.52371, -105.78730, -105.59401),
+                            lat = c(40.37618, 40.49974, 40.56746))
+
+dams_sf <- st_as_sf(dams, coords = c("long", "lat"), crs = 4269) 
+bounds_sf <- st_as_sf(map_bounds, coords = c("long", "lat"), crs = 4269) 
+mark_sf <- st_as_sf(markers, coords = c("long", "lat"), crs = 4269)
+
+elev <- tigris::counties(state = "CO") %>% 
+  st_transform(4269) %>% 
+  filter(NAME %in% c("Larimer", "Grand")) %>% 
+  get_elev_raster(., z = 10) %>% 
+  rast()
+
+elev_crop <- crop(elev, bounds_sf)
+
+tm_shape(elev_crop) + 
+  tm_raster(col.scale = tm_scale_continuous(values = "-brewer.yl_gn_bu"), 
+            col.legend = tm_legend(title = "Elevation (m)", 
+                                   reverse = T)) + 
+  tm_shape(mark_sf) + 
+  tm_text("name", 
+          size = 0.8, 
+          col = "white") + 
+  tm_shape(dams_sf) + 
+  tm_symbols(size = 0.5, 
+          fill = "darkorange", 
+          shape = "type", 
+          shape.scale = tm_scale(values = c(24, 21)), 
+          shape.legend = tm_legend(title = "Dam type")) + 
+  tm_scalebar(position = c("left", "top")) + 
+  tm_compass(position = c("left", "top")) + 
+  tm_credits("Elevation data downloaded from R's elevatr package", 
+             position = tm_pos_out("center", "bottom"),  
+             fontface = "italic")
+```
+
+*Figure 3: Locations of surveyed beaver dams and BDAs*
+
+
+## Methods
+
+All data were collected through field surveys in June-September of 2026. Key data collected include: water surface elevation (WSE) on both sides of the dam; channel cross-sections and dimensions on both sides of the dam; transects of water depth at regular intervals through ponds; stream discharge above and below the pond; dam dimensions (height, width, length/thickness); and qualitative observations about dam materials, streambed composition (silt, gravel, organics, etc.), and dam flow states (i.e., was water flowing over, through, and/or around the dam). Additionally, a salt slug tracer test was conducted at many sites to assess mean residence time in ponds and other flow characteristics. To run these tracer tests, electrical conductivity (EC) probes were set up in the stream above and below the ponds and set to log conductivity and salinity at two-second intervals. Salt was then mixed with stream water in 5-gallon buckets, which were dumped into the stream at a known time above the first conductivity probe. The resulting wave of salt was tracked by the EC probes as it progressed downstream, and the mean residence time was determined based on the difference in timing between the breakthrough curves of the upstream and downstream probes.
+
+
+#### Analytical methods
+
+Permeability was calculated according to Darcy's Law, which describes fluid flow through a porous medium. Darcy's Law can be reworked (Eq. 1) to describe the hydraulic conductivity $K$ of a dam in terms of the discharge $Q$, cross-sectional area $A$, distance traveled $L$, and change in hydraulic head ${\Delta}h$. Hydraulic conductivity can then be used in an extension of Darcy's Law (Eq. 2) to determine the intrinsic permeability $k_i$ of the porous medium based on the dynamic viscosity ${\mu}$ of the fluid, the fluid density ${\rho}$, and the gravitational acceleration $g$.
+
+$$
+\text{Equation 1: } K = \frac{QL}{A{\Delta}h}
+$$
+
+$$
+\text{Equation 2: } k = \frac{K{\mu}}{{\rho}g}
+$$
+
+Hydraulic roughness $n$ was calculated based on the change in hydraulic head ${\Delta}h$, distance traveled $L$, the hydraulic radius $R$, and the velocity of the water $u$ (Eq. 3). (Hydraulic radius equals the cross-sectional area divided by the wetted perimeter.) This method was pulled heavily from Hahn et al. (2026), who developed methods for calculating hydraulic roughness for logjams.
+
+$$
+\text{Equation 3: } n = \sqrt\frac{{\Delta}hR^{\frac{4}{3}}}{Lu^2}
+$$
+
+As noted above, mean residence time $t$ was calculated in two ways. The first method was by dividing the volume of the pond by the discharge below the dam (Eq. 4). Pond volume was calculated by integrating transects of depth measurements across the pond in ArcGIS Pro. The second method was by determining the time at which the center of mass, or centroid, of the salt slug tracer passed each EC probe in the stream and subtracting the time for the upstream probe from the time for the downstream probe. The centroid time $t$ was located by dividing a time-weighted integral of concentration $C$ and discharge $Q$ at each probe by an unweighted version of the same (Eq. 5; reprinted from Eq. 10 in Field, 1999). Given the realities of fieldwork and the complex curves generated by the salt slugs, the discharge was assumed to be constant during the tracer test and the integral was converted to a Riemann sum of each logged point from the EC probes (Eq. 6).
+
+$$
+\text{Equation 4: } t = \frac{V}{Q}
+$$
+
+$$
+\text{Equation 5: } t = \frac{ \int_{t_0}^{t_f} tC(t)Q(t)dt } { \int_{t_0}^{t_f} C(t)Q(t)dt }
+$$
+
+$$
+\text{Equation 6: } t = \frac{ Q {\Sigma}_{i = t_0}^{t_f} tC_i } { Q {\Sigma}_{i = t_0}^{t_f} C_i }
+$$
+
+Data were analyzed using statistical models in R. Linear mixed-effects models were selected, as some dams were measured at multiple points during the season to better assess how different discharges change the measured parameters. Dam ID was therefore included as a random effect. All three parameters of interest were log-transformed to account for skewedness and improve model assumptions. Additionally, the inverse of permeability (i.e., $ln(k_i)^{-1}$) was used as a response variable. Permeability is inversely related to the other parameters of interest (see Fig. 5), so inverting it for model construction ensured that all models would operate in the same way. Models were initially run as single-variable models, then rerun with dam type (beaver or BDA) and discharge combined with the other variables of interest. Dam type and discharge were selected as they were consistently the most significant variables and logically seemed the most likely confounding factors in relationships with other variables. To deal with issues of sample size, both the single- and multivariable models were also run within a wild bootstrap in which the model residuals were resampled. 
+
+## Results
+
+Figure 4 presents the differences in permeability, roughness, and residence time for beaver dams and BDAs. Residence time was determined for fewer dams due to the time-intensive nature of the measurements. Beaver dams tend to have lower permeability, greater roughness, and longer residence times than BDAs - that is to say, they are generally better at retaining water - but both groups have a wide spread of values with significant overlap for all three parameters. Differences between means, as determined by a single-variable linear mixed-effects model, were significant at the 0.01 level for permeability and roughness but were not significant for residence time. That said, residence time has a noticeably smaller sample size, which may contribute to the larger p-value. (Residence time was the most time-consuming parameter to measure and required more constraints in terms of pond size, inlets, and outlets, so it was not determined for all ponds.) The median, mean, and standard error for each parameter (grouped by dam type) can be found in Table 1. 
+
+Note that for all results, the residence time values used are based on the salt-slug tracer test, not pond volume.
+
+```{r}
+# compare roughness
+n <- dams %>% 
+  ggplot(aes(x = type, y = man_n, color = type, shape = type)) + 
+  geom_boxplot(fill = NA, outliers = F, linewidth = 1) + 
+  geom_jitter(width = 0.2, size = 2, alpha = 0.5) + 
+  theme_minimal() + 
+  scale_color_manual(values = c("darkorange", "navy")) + 
+  scale_shape_manual(values = c(17, 16)) + 
+  lims(y = c(0.3, 40)) + 
+  scale_y_continuous(trans = "log10") + 
+  labs(title = "Comparing hydraulic parameters between beaver dams and BDAs", 
+       y = "Roughness (Manning's n, log scale)", 
+       color = NULL, 
+       shape = NULL) + 
+  theme(legend.position = "bottom", 
+        plot.title = element_text(hjust = 0.5), 
+        axis.title.x = element_blank(), 
+        axis.text.x = element_blank()) + 
+  annotate("text", x = 1, y = 30, label = "difference = 8.312, \np = 0.00343", fontface = "italic", size = 2.5) + 
+  annotate("text", x = 0.8, y = 100, label = "n = 16", fontface = "italic", size = 2.5) + 
+  annotate("text", x = 2.25, y = 100, label = "n = 18", fontface = "italic", size = 2.5)
+
+# compare permeability
+k <- dams %>% 
+  ggplot(aes(x = type, y = perm*10^4, color = type, shape = type)) + 
+  geom_boxplot(fill = NA, outliers = F, linewidth = 1) + 
+  geom_jitter(width = 0.2, size = 2, alpha = 0.5) + 
+  theme_minimal() + 
+  scale_color_manual(values = c("darkorange", "navy")) + 
+  scale_shape_manual(values = c(17, 16)) + 
+  labs( #title = "permeability between beaver dams and BDAs",   I only need one title and one legend since I'll combine all three plots into one
+       y = bquote("Intrinsic permeability " (cm^2)), 
+       color = "Dam type", 
+       shape = "Dam type") + 
+  scale_y_continuous(label = scientific) + 
+  theme(legend.position = "none", 
+        axis.title.x = element_blank(), 
+        axis.text.x = element_blank()) + 
+  annotate("text", x = 1.7, y = 0.0013, label = "difference = 2.401e-4, \np = 0.00342", fontface = "italic", size = 2.5) + 
+  annotate("text", x = 0.7, y = 0.0011, label = "n = 16", fontface = "italic", size = 2.5) + 
+  annotate("text", x = 2.25, y = 0.0011, label = "n = 18", fontface = "italic", size = 2.5)
+
+# compare residence time
+t <- dams %>% 
+  filter(res_trace < 2000) %>% 
+  ggplot(aes(x = type, y = res_trace/60, color = type, shape = type)) + 
+  geom_boxplot(fill = NA, outliers = F, linewidth = 1) + 
+  geom_jitter(width = 0.2, size = 2, alpha = 0.5) + 
+  theme_minimal() + 
+  scale_color_manual(values = c("darkorange", "navy")) + 
+  scale_shape_manual(values = c(17, 16)) + 
+  lims(y = c(0, 27)) + 
+  labs( #title = "Residence time between beaver dams and BDAs", 
+       y = "Mean water residence time (min)", 
+       color = "Dam type", 
+       shape = "Dam type") + 
+  theme(legend.position = "none", 
+        axis.title.x = element_blank(), 
+        axis.text.x = element_blank()) + 
+  annotate("text", x = 1.5, y = 24, label = "difference = 291, \np = 0.0793", fontface = "italic", size = 2.5) + 
+  annotate("text", x = 0.8, y = 21, label = "n = 13", fontface = "italic", size = 2.5) + 
+  annotate("text", x = 2.25, y = 21, label = "n = 8", fontface = "italic", size = 2.5)
+
+k + n + t
+```
+
+*Figure 4: Box plots comparing permeability, roughness, and mean residence time for beaver dams and BDAs. Differences and p-values are based on the coefficient from a linear mixed-effects model. Additionally, note that roughness uses a log scale due to significant right-skewedness, while permeability and residence time use untransformed scales.*
+
+*Table 1: Basic statistics for the three parameters of interest grouped by dam type*
+
+```{r}
+k_stats <- dams %>%         # calculate stats for permeability
+  group_by(type) %>% 
+  summarize("Count" = n(),
+            "Median" = median(perm*10^4), 
+            "Mean" = mean(perm*10^4), 
+            "Standard error" = sd(perm*10^4)/sqrt(n()))
+
+n_stats <- dams %>%         # calculate stats for roughness
+  group_by(type) %>% 
+  summarize("Count" = n(),
+            "Median" = median(man_n), 
+            "Mean" = mean(man_n), 
+            "Standard error" = sd(man_n)/sqrt(n()))
+
+t_stats <- dams %>%         # calculate stats for residence time
+  filter(!is.na(res_trace) & res_trace < 2000) %>%    # remove NAs and one large outlier
+  group_by(type) %>% 
+  summarize("Count" = n(),
+            "Median" = median(res_trace/60), 
+            "Mean" = mean(res_trace/60), 
+            "Standard error" = sd(res_trace/60)/sqrt(n()))
+
+bind_rows(k_stats, n_stats, t_stats) %>% 
+  rename("Dam type" = "type") %>% 
+  knitr::kable(align = "lcccr") %>% 
+  pack_rows(index = c("Intrinsic permeability (cm^2)" = 2, "Roughness (Manning's n, unitless)" = 2, "Mean residence time (min)" = 2)) %>% 
+  kable_styling(full_width = T)
+  
+```
+
+Figure 5 presents relationships between the parameters of interest. Residence time is shown as a function of both permeability and roughness, and roughness is shown as a function of permeability. The three variables are all broadly correlated with one another. For permeability and roughness, this is not terribly surprising, as they both incorporate ${\Delta}h/L$ and include other variables that are related to one another ($Q$ and $u$). That said, this correlation is still worth nothing, and the correlations between these two parameters and residence time have no such formula-based explanation. 
+
+Figure 5 also shows differences between dam designs. BDAs have no standard construction method (Wheaton et al., 2019) and can fall into several broad styles. Most of the BDAs surveyed for this project fell into one of two types: post-willow weave (Fig. 2, center) and conifer logjam (Fig. 2, right). A few consisted of a logjam structure with no sediment intentionally packed in, but these structures had accumulated enough sediment to mostly fill in the pond and cause the structure to act more like a beaver dam. Beaver dams tend to follow the same construction pattern (at least within the southern Rockies), but one surveyed beaver dam had been abandoned and silted in, creating a similar effect to the silted-in BDAs. These dams collectively were grouped as "Inactive" due to the lack of maintenance or dredging by either beavers or humans.
+
+```{r}
+# residence time (tracer test) based on roughness, with reasonable limits
+t_n <- dams %>% 
+  filter(res_trace < 2000) %>%        # remove a key outlier
+  ggplot(aes(x = man_n, y = res_trace/60)) + 
+  geom_point(aes(color = design, shape = type), size = 2) + 
+  theme_minimal() + 
+  scale_color_manual(values = unname(paletteMartin[3:6])) + 
+  scale_shape_manual(values = c(17, 16)) + 
+  scale_x_continuous(trans = "log10") + 
+  theme(legend.position = "none") + 
+  labs(x = "Manning's n, log scale", 
+       y = "Mean water residence time (min)", 
+       color = "Dam design", 
+       shape = "Dam type")
+
+# residence time (tracer test) based on intrinsic permeability
+t_k <- dams %>% 
+  filter(res_trace < 2000) %>% 
+  ggplot(aes(x = perm*10^4, y = res_trace/60)) + 
+  geom_point(aes(color = design, shape = type), size = 2) + 
+  theme_minimal() + 
+  scale_color_manual(values = unname(paletteMartin[3:6])) + 
+  scale_shape_manual(values = c(17, 16), 
+                     guide = F) + 
+  theme(legend.position = "bottom") + 
+  labs(x = bquote("Permeability " (cm^2)), 
+       y = "Mean water residence time (min)", 
+       color = "Dam design")
+
+# roughness based on intrinsic permeability
+n_k <- dams %>% 
+  ggplot(aes(x = perm*10^4, y = man_n)) + 
+  geom_point(aes(color = design, shape = type), size = 2,) + 
+  theme_minimal() + 
+  scale_y_continuous(trans = "log10") + 
+  scale_color_manual(values = unname(paletteMartin[3:6])) + 
+  scale_shape_manual(values = c(17, 16)) + 
+  theme(legend.position = "none") + 
+  labs(x = bquote("Permeability " (cm^2)), 
+       y = "Manning's n (log scale)", 
+       color = "Dam design", 
+       shape = "Dam type")
+
+n_k + t_k + t_n
+```
+
+*Figure 5: Parameters of interest related to one another. Triangles represent BDAs, and circles represent beaver dams. Note that, because residence time was not measured for all dams, the plots comparing residence time have fewer points than the other plot, and the scale for roughness is different on the roughness-residence time plot. Additionally, note that roughness uses a log scale due to significant right-skewedness, while permeability and residence time use untransformed scales.* 
+
+Figure 6 presents the parameters of interest as a function of stream discharge below the dam. Higher discharge tends to "float" organic material and wash away fine sediment, thus increasing the permeability of a dam. Discharge also tends to decrease hydraulic roughness by reducing the effects of obstructions on streamflow (a given sized rock has less impact on a deeper stream, for instance). Finally, discharge tends to decrease mean residence time by pushing more water through a given-sized pond. (In mathematical terms, $Q$ increases much faster than $V$; see Eq. 4.)
+
+While none of the plots in Fig. 6 obviously show these relationships, they are much more evident if we focus on specific dams that were measured multiple times at different points in the season. Figure 7 presents permeability and roughness as functions of discharge for this subset of dams only, with trend lines connecting higher- and lower-flow measurements for each dam. Note that Fig. 7, in addition to showing a strong, consistent relationship between the parameters of interest and stream discharge, resolves some of the overlap between dam types shown in Fig.4; all (two) beaver dams have higher roughness and lower permeability than all (four) BDAs for a given discharge. 
+
+```{r, fig.dim = c(5, 7.5)}
+# permeability based on downstream discharge
+k_q <- dams %>% 
+  ggplot(aes(x = Q_cms_ds, y = perm*10^4)) + 
+  geom_point(aes(color = design, shape = type)) + 
+  theme_minimal() + 
+  scale_color_manual(values = unname(paletteMartin[3:6])) + 
+  scale_shape_manual(values = c(17, 16)) + 
+  theme(legend.position = "none", 
+        axis.title.x = element_blank(), 
+        axis.text.x = element_blank()) + 
+  xlim(c(0, 0.51)) + 
+  labs(x = "Stream discharge (cms)", 
+       y = bquote("Permeability " (cm^2)))
+
+# roughness based on downstream discharge
+n_q <- dams %>% 
+  ggplot(aes(x = Q_cms_ds, y = man_n)) + 
+  geom_point(aes(color = design, shape = type)) + 
+  theme_minimal() + 
+  scale_y_continuous(trans = "log10") + 
+  scale_color_manual(values = unname(paletteMartin[3:6])) + 
+  scale_shape_manual(values = c(17, 16)) + 
+  theme(legend.position = "none", 
+        axis.title.x = element_blank(), 
+        axis.text.x = element_blank()) + 
+  xlim(c(0, 0.51)) + 
+  labs(x = "Stream discharge (cms)", 
+       y = "Manning's n (log scale)")
+
+# residence time (tracer test) based on downstream discharge
+t_q <- dams %>% 
+  filter(res_trace < 2000) %>% 
+  ggplot(aes(x = Q_cms_ds, y = res_trace/60)) + 
+  geom_point(aes(color = design, shape = type)) + 
+  theme_minimal() + 
+  scale_color_manual(values = unname(paletteMartin[3:6])) + 
+  scale_shape_manual(values = c(17, 16), 
+                     guide = F) + 
+  theme(legend.position = "bottom") + 
+  xlim(c(0, 0.51)) + 
+  labs(x = "Stream discharge (cms)", 
+       y = "Residence time (min)", 
+       color = "Dam design")
+
+k_q / n_q / t_q
+```
+
+*Figure 6: Parameters of interest as functions of stream discharge. Colors indicate different design styles, while shapes indicate dam type (triangles for BDAs, circles for beaver dams). Again, note that residence time was not measured for all dams, so the residence time plot has fewer points. Additionally, note that roughness uses a log scale due to significant right-skewedness, while permeability and residence time use untransformed scales.*
+
+```{r, fig.dim = c(5, 5)}
+# comparing permeability at different discharges
+pd <- dams %>% 
+  filter(code %in% c("KBC-04", "KBC-05", "KBC-06", "KBC-07", "CMC-03", "CMC-06")) %>%       # select only the dams that were surveyed multiple times
+  ggplot(aes(x = Q_cms_ds, y = perm * 10^4, color = type, linetype = type, shape = code)) + 
+  geom_point(size = 4) + 
+  geom_smooth(method = "lm", se = F, linewidth = 1) + 
+  theme_minimal() + 
+  scale_color_manual(values = c("darkorange", "navy")) + 
+  labs(y = bquote("Permeability " (cm^2)) 
+       )+ 
+         theme(legend.position = "none", 
+               axis.title.x = element_blank(), 
+               axis.text.x = element_blank())
+
+# comparing roughness at different discharges
+nd <- dams %>% 
+  filter(code %in% c("KBC-04", "KBC-05", "KBC-06", "KBC-07", "CMC-03", "CMC-06")) %>% 
+  ggplot(aes(x = Q_cms_ds, y = man_n, color = type, linetype = type, shape = code)) + 
+  geom_point(size = 4) + 
+  geom_smooth(method = "lm", se = F, linewidth = 1) + 
+  theme_minimal() + 
+  scale_color_manual(values = c("darkorange", "navy")) + 
+  labs(x = "Stream discharge (cms)", 
+       y = "Manning's n", 
+       color = NULL, 
+       linetype = NULL) + 
+  theme(legend.position = "bottom") + 
+  scale_shape(guide = "none") + 
+  scale_y_continuous(limits = c(0, 3.5))
+
+pd / nd
+```
+
+*Figure 7: Repeat surveys of permeability and roughness for the same dams at different discharges. Shape indicates the unique dam being measured. All four BDAs subject to repeat measurements were conifer logjam-style BDAs.*
+
+Mean residence time was only resurveyed for two structures - one BDA and one beaver dam - so the results of that resurvey are displayed in Table 2. As with roughness and permeability, residence time consistently decreases with discharge for a given structure. 
+
+*Table 2: Residence time for the same dams at different discharges. Note that discharge decreases through the season; note as well that the changes in residence time remain the same regardless of which method is used.*
+
+```{r}
+dams %>% 
+  filter(code %in% c("KBC-06", "CMC-06")) %>% 
+  arrange(type, surv_date) %>% 
+  select(surv_date, Q_cms_ds, res_vol, res_trace) %>% 
+  kable(align = "lccc", 
+        col.names = c("Survey date", "Discharge (cms)", "Mean residence time by volume (sec)", "Mean residence time by tracer (sec)")) %>% 
+  pack_rows(index = c("BDA (conifer logjam" = 2, "Beaver dam" = 3)) %>% 
+  kable_styling(full_width = T)
+```
+
+Linear regression models provide strong evidence of the importance of both dam type (beaver vs. BDA) and stream discharge on the parameters of interest. Table 3 presents the coefficients obtained from linear regression models describing the parameters of interest in terms of stream discharge and dam type. Results are statistically significant at the 1% level for both predictor variables against both permeability and roughness. For residence time, results are significant at the 5% level for dam type and not significant for discharge. Again, it's unclear whether this represents a true lack of significance or simply a smaller sample size. 
+
+*Table 3: Fixed coefficients from linear mixed-effects models comparing dam type and stream discharge to the parameters of interest. "Beaver dam" refers to the percent change in each parameter from a BDA to a beaver dam, assuming discharge remains constant. For discharge the percent difference is reported per tenth of a cms for better interpretability.*
+
+```{r}
+mm_k_type_Q <- lmer(log(1/perm) ~ type + Q_cms_ds + (1|code), data = dams) 
+k_mod <- summary(mm_k_type_Q)$coefficients
+
+k_df <- data.frame(               # convert model coefficients to a data frame
+  term = rownames(k_mod), 
+  estimate = k_mod[, "Estimate"], 
+  se = k_mod[, "Std. Error"], 
+  t.value = k_mod[, "t value"], 
+  p.value = k_mod[, "Pr(>|t|)"]
+  ) %>% 
+  filter(term != "(Intercept)") %>%       # remove the intercept term
+  mutate(diff = ifelse(                   # convert model coefficients to real percent changes
+    term == "Q_cms_ds", 
+    100*(exp( -estimate*0.1 )-1),    # convert discharge difference from cms to cfs for ease of interpretation
+    100*(exp(-estimate)-1)
+    ) )
+k_df$term <- c("Beaver dam", "Discharge (cfs)")
+
+mm_n_type_Q <- lmer(log(man_n) ~ type + Q_cms_ds + (1|code), data = dams) 
+n_mod <- summary(mm_n_type_Q)$coefficients
+
+n_df <- data.frame(               # convert model coefficients to a data frame
+  term = rownames(n_mod), 
+  estimate = n_mod[, "Estimate"], 
+  se = n_mod[, "Std. Error"], 
+  t.value = n_mod[, "t value"], 
+  p.value = n_mod[, "Pr(>|t|)"]
+  ) %>% 
+  filter(term != "(Intercept)") %>%       # remove the intercept term
+  mutate(diff = ifelse(                   # convert model coefficients to real percent changes
+    term == "Q_cms_ds", 
+    100*(exp( estimate*0.1 )-1),    # convert discharge difference from cms to cfs for ease of interpretation
+    100*(exp(estimate)-1)
+    ) )
+n_df$term <- c("Beaver dam", "Discharge (cfs)")
+
+mm_t_type_Q <- lmer(log(res_trace) ~ type + Q_cms_ds + (1|code), data = dams) 
+t_mod <- summary(mm_t_type_Q)$coefficients
+
+t_df <- data.frame(               # convert model coefficients to a data frame
+  term = rownames(t_mod), 
+  estimate = t_mod[, "Estimate"], 
+  se = t_mod[, "Std. Error"], 
+  t.value = t_mod[, "t value"], 
+  p.value = t_mod[, "Pr(>|t|)"]
+  ) %>% 
+  filter(term != "(Intercept)") %>%       # remove the intercept term
+  mutate(diff = ifelse(                   # convert model coefficients to real percent changes
+    term == "Q_cms_ds", 
+    100*(exp( estimate*0.1 )-1),    # convert discharge difference from cms to cfs for ease of interpretation
+    100*(exp(estimate)-1)
+    ) )
+t_df$term <- c("Beaver dam", "Discharge (0.1 cms)")
+
+bind_rows(k_df, n_df, t_df) %>% 
+  remove_rownames() %>% 
+  select(term, diff, everything()) %>% 
+  knitr::kable(align = "lccccr", 
+               col.names = c("Coefficient", "Percent difference", "Estimate", "Standard error", "t-value", "p-value")) %>% 
+  pack_rows(index = c("Intrinsic permeability (sample size = 34)" = 2, "Roughness (Manning's n; sample size = 34)" = 2, "Mean residence time (sample size = 22)" = 2)) %>% 
+  kable_styling(full_width = T)
+```
+
+
+## References
+
+-   Field, M.S. (1999) The QTRACER program for tracer-breakthrough curve analysis for karst and fractured-rock aquifers. United States Environmental Protection Agency, 600, R-98, 156a, 150p. 
+-   Hahn, A., Morrison, R.R., Triantafillou, S., & Wohl, E. (2026). Predicting head loss and hydraulic roughness of channel-spanning large wood jams. Geophysical Research Letters, 53, e2026GL122411 (doi:10.1029/2026GL122411)
+-   Mertz, C. (2025) Restoration prioritization of upper Colorado tributaries in the Kawuneeche Valley, Rocky Mountain National Park, CO. Colorado State University Library: Master’s Thesis. 
+-   Wheaton, J.M., Bennett, S.N., Bouwes, N., Maestas, J.D., & Shahveridian, S.M., eds. (2019) Low-tech process-based restoration of riverscapes: Design manual. Utah State University Restoration Consortium, 288 p. (http://lowtechpbr.restoration.usu.edu/manual) 
+
